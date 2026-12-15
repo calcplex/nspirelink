@@ -1,0 +1,22 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 CalcPlex. Part of nspirelink: https://github.com/calcplex/nspirelink
+
+   Connect first, on a hub (nspire-send.mjs FIRST): served after
+   nspire-send.css, only where the site's build switches it on. Layout
+   only; the colours stay the panel's and the buttons' own. */
+
+/* Every card keeps its Download button until a calculator is connected;
+   the module hides it ([hidden]) once Send to calculator takes its place. */
+html:not(.ns-nosend) .ns-dl.ns-first-dl:not([hidden]) { display: block; }
+.evo-game-row .ns-send.ns-wait { display: none; }
+
+/* The panel where Send runs (the quiet line elsewhere is as before), at a
+   card button's weight: one 16px line with Connect under it (beside it where
+   both fit), Connect the size and weight of a card's Download button, no
+   shadow, about half the padding. */
+html:not(.ns-nosend) #ns-conn[data-ns-first] { padding: 14px 20px 12px; margin: 1em auto 1.5em; box-shadow: none; }
+html:not(.ns-nosend) #ns-conn[data-ns-first] .ns-on { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 16px; }
+html:not(.ns-nosend) #ns-conn[data-ns-first] .ns-on .msg { font-size: 16px; line-height: 1.4; }
+html:not(.ns-nosend) #ns-conn[data-ns-first] .btn { margin: 0; padding: 10px 20px; font-size: 15px; font-weight: 400; }
+html:not(.ns-nosend) #ns-conn[data-ns-first] .ns-sub { flex-basis: 100%; margin: 0; }
+.ns-onwin #ns-conn[data-ns-first] .ns-winhint { display: none; }

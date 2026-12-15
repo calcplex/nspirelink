@@ -40,6 +40,14 @@ const PLATFORM = PREVIEW && /[?&]win=1\b/.test(location.search) ? 'windows' : pl
 
 const LEAF = CFG.nsPage === 'leaf';
 const PROGRAMS = CFG.nsKind === 'programs';
+// FIRST-BEGIN
+// Connect first (data-ns-first on a hub's tag): every card keeps its own
+// Download button until a calculator is connected, and only then shows Send
+// to calculator, with Download under its arrow. The panel is the one way to
+// connect. A closed picker leaves the panel as it was; any other failure
+// says why in the panel's own colours, and the cards stay on Download.
+const FIRST = !LEAF && CFG.nsFirst !== undefined;
+// FIRST-END
 
 // The words the site's build writes into the panel, so the first paint here
 // changes nothing.
@@ -88,6 +96,18 @@ function paint(state, extra = {}) {
     `<button type="button" class="btn ns-conn-go"${disabled ? ' disabled' : ''}>${label}</button>`;
   // Shown on Windows only (<html class="ns-onwin">, set in <head>).
   const hint = `<p class="ns-sub ns-winhint">${WIN_HINT}</p>`;
+// FIRST-BEGIN
+  if (FIRST && state === 'fail') {
+    if (extra.reason === 'cancelled') {
+      state = 'idle';
+    } else {
+      panel.className = 'evo-conn';
+      on.innerHTML = `<p class="msg">${esc(failWords(extra.reason))}</p>${goButton()}`;
+      on.querySelector('.ns-conn-go').addEventListener('click', () => { connect(); });
+      return;
+    }
+  }
+// FIRST-END
   panel.className = 'evo-conn' + (state === 'ok' ? ' ok' : state === 'fail' ? ' warn' : '');
   if (state === 'idle') {
     on.innerHTML = `<p class="msg">${PANEL_ON}</p>${LEAF ? '' : goButton()}${hint}`;
@@ -315,6 +335,13 @@ function mountCard(btn) {
     split.setDelete(!!c.there?.ours, busy);
     split.setRemove(!link);
     split.setBusy(busy);
+// FIRST-BEGIN
+    if (FIRST) {
+      const linked = !!(link && calc);
+      btn.closest('.ns-send').classList.toggle('ns-wait', !linked);
+      if (dl) (dl.closest('.wp-block-button') || dl).hidden = linked;
+    }
+// FIRST-END
   };
   cards.push(c);
 }
