@@ -17,7 +17,7 @@
    by the module when the games list does not load): one quiet line instead
    of the panel, and the cards as they always were (Download, no Send). */
 #ns-conn .ns-off { display: none; }
-.ns-nosend #ns-conn .ns-on { display: none; }
+.ns-nosend #ns-conn .ns-on, .ns-nosend #ns-conn .ce-hint { display: none; }
 .ns-nosend #ns-conn .ns-off { display: block; margin: 0; font-size: 15px; }
 .ns-nosend #ns-conn { padding: 12px 18px; background: #f6f6f6; border-color: #e3e3e3; color: #555; box-shadow: none; }
 .ns-nosend .ns-send { display: none; }

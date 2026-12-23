@@ -92,6 +92,8 @@ function failWords(reason) {
 
 function paint(state, extra = {}) {
   const on = panel.querySelector('.ns-on');
+  const pickHint = panel.querySelector('.ce-hint');
+  if (pickHint) pickHint.hidden = state === 'ok' || state === 'fail';
   const goButton = (label = 'Connect your calculator', disabled = false) =>
     `<button type="button" class="btn ns-conn-go"${disabled ? ' disabled' : ''}>${label}</button>`;
   // Shown on Windows only (<html class="ns-onwin">, set in <head>).
