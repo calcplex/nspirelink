@@ -25,9 +25,9 @@
 // lists (a page under a hub reads the hub's list). data-ns-kind="programs"
 // marks the math hub and its pages.
 
-import { LINK_LOST } from '../nspirelink.mjs';
+import { LINK_LOST, CX2_PRODUCT_ID } from '../nspirelink.mjs';
 import {
-  openLink, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, failDetail, platformOf,
+  openLink, relink, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, failDetail, platformOf,
   connectParams, calcLine,
 } from './sendgame.mjs';
 import { makeOneSplit, showIn, showBusy, watchMenus } from './send-ui.mjs';
@@ -44,8 +44,8 @@ const PROGRAMS = CFG.nsKind === 'programs';
 // Connect first (data-ns-first on a hub's tag): every card keeps its own
 // Download button until a calculator is connected, and only then shows Send
 // to calculator, with Download under its arrow. The panel is the one way to
-// connect. A closed picker leaves the panel as it was; any other failure
-// says why in the panel's own colours, and the cards stay on Download.
+// connect. A failure says what to do in the panel's own colours, and the
+// cards stay on Download.
 const FIRST = !LEAF && CFG.nsFirst !== undefined;
 // FIRST-END
 
@@ -82,7 +82,7 @@ function changed() {
 
 // A page has no Connect button: its Send to calculator connects.
 function failWords(reason) {
-  const text = failText(reason);
+  const text = failText(reason, PLATFORM);
   return LEAF ? text.replace(/\b([Cc])lick Connect\b/g, '$1lick Send to calculator') : text;
 }
 
@@ -98,14 +98,10 @@ function paint(state, extra = {}) {
   const hint = `<p class="ns-sub ns-winhint">${WIN_HINT}</p>`;
 // FIRST-BEGIN
   if (FIRST && state === 'fail') {
-    if (extra.reason === 'cancelled') {
-      state = 'idle';
-    } else {
-      panel.className = 'evo-conn';
-      on.innerHTML = `<p class="msg">${esc(failWords(extra.reason))}</p>${goButton()}`;
-      on.querySelector('.ns-conn-go').addEventListener('click', () => { connect(); });
-      return;
-    }
+    panel.className = 'evo-conn';
+    on.innerHTML = `<p class="msg">${esc(failWords(extra.reason))}</p>${goButton()}`;
+    on.querySelector('.ns-conn-go').addEventListener('click', () => { connect(); });
+    return;
   }
 // FIRST-END
   panel.className = 'evo-conn' + (state === 'ok' ? ' ok' : state === 'fail' ? ' warn' : '');
@@ -147,11 +143,13 @@ async function connect() {
     calc = await readCalculator(link, games);
     for (const c of cards) c.there = calc.onCalc.get(c.game.file) ?? null;
     paint('ok');
-    track('nspire_connect', connectParams(calc));
+    const mended = ['noHandshake', 'repeatDropped', 'badMessage'].filter(k => link.anomalies[k]).join(' ');
+    track('nspire_connect', { ...connectParams(calc), ...(mended ? { detail: mended } : {}) });
     return true;
   } catch (e) {
-    const reason = failReason(e, { platform: PLATFORM, productId: e?.productId ?? link?.device?.productId });
-    track('nspire_connect_fail', { reason, ...(e?.code ? { code: e.code } : {}), ...(failDetail(e) ? { detail: failDetail(e) } : {}) });
+    const productId = e?.productId ?? link?.device?.productId;
+    const reason = failReason(e, { platform: PLATFORM, productId });
+    track('nspire_connect_fail', { reason, ...(productId ? { model: productId === CX2_PRODUCT_ID ? 'cx2' : 'cx' } : {}), ...(e?.code ? { code: e.code } : {}), ...(failDetail(e) ? { detail: failDetail(e) } : {}) });
     await dropLink();
     paint('fail', { reason });
     return false;
@@ -263,17 +261,26 @@ function mountCard(btn) {
       showBusy(status, 'Getting the file…');
       const { bytes, notice } = await gameBytes(game);
       showBusy(status, 'Sending to your calculator… 0%');
-      const r = await sendGame(link, game, bytes, {
-        info: calc.info, replace, notice,
+      // Once bytes went over, a file of that name is what this send left there.
+      let began = replace;
+      const put = async () => sendGame(link, game, bytes, {
+        info: await link.info(), replace: began, notice,
         onProgress: (sent, total) => {
+          began = true;
           const pct = Math.floor(100 * sent / total);
           split.label(`Sending… ${pct}%`);
           showBusy(status, `Sending to your calculator… ${pct}%`);
         },
       });
-      track('nspire_send', { game: game.file, result: r.result, ...(replace ? { replace: 1 } : {}) });
+      let relinked = false;
+      const r = await put().catch(async e => {
+        if (e?.code !== 'TIMEOUT') throw e;
+        try { link = await relink(link); } catch { throw e; }
+        relinked = true;
+        return put();
+      });
+      track('nspire_send', { game: game.file, result: r.result, ...(replace ? { replace: 1 } : {}), ...(relinked ? { detail: 'relinked' } : {}) });
       if (r.result === 'sent') {
-        calc.info = await link.info();
         c.there = { size: bytes.length, ours: true };
         showIn(status, `<p>${esc(sendText(game, r))}</p>`, 'ok');
       } else if (r.result === 'exists_different') {
@@ -304,7 +311,6 @@ function mountCard(btn) {
       showBusy(status, 'Deleting…');
       const r = await deleteGame(link, game);
       track('nspire_delete', { game: game.file, result: r.result, ...(via ? { from: via } : {}) });
-      if (r.result === 'deleted') calc.info = await link.info();
       c.there = r.result === 'not_ours' ? c.there : null;
       showIn(status, `<p>${esc(deleteText(game, r))}</p>`, r.result === 'deleted' ? 'ok' : 'warn');
     } catch (e) {

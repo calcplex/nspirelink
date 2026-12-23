@@ -38,13 +38,6 @@ await link.delete('/Game.tns');
 Errors are `NspireLinkError` with a stable `code`; the ones in `LINK_LOST`
 close the link. Operations on one link run one at a time.
 
-## Status
-
-Tested against the simulator, and the classic path against TI's OS 4.5.5 in
-an emulator. Observed on hardware with a CX II CAS (OS 5.0) through Chrome on
-macOS; the original CX has not been tried on hardware yet, and Windows and
-Linux have not been tried.
-
 ## Platforms
 
 Chromium browsers only (WebUSB). An original CX on Windows needs a WinUSB

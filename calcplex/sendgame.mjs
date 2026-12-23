@@ -57,6 +57,19 @@ export async function openLink({ usb = globalThis.navigator?.usb, wait = ms => n
   }
 }
 
+/** A new link over the calculator of one that stopped answering. The browser's list is not asked. */
+export async function relink(link, options) {
+  const next = NspireLink.fromDevice(link.device, options);
+  try {
+    await next.open();
+    await next.ready();
+    return next;
+  } catch (e) {
+    await next.close();
+    throw e;
+  }
+}
+
 /**
  * Everything the page shows after Connect: { info, verdict, addon, onCalc },
  * onCalc mapping each game's file to { size, ours } when My Documents has a
@@ -206,20 +219,25 @@ export function failReason(err, { platform = '', productId } = {}) {
 }
 
 /**
- * The raw failure for analytics, at most 100 characters (GA4's limit):
- * the link's step and the browser's error name and message, e.g.
- * "claim NetworkError: Unable to claim interface.". '' when there is none.
+ * The raw failure for analytics, at most 100 characters (GA4's limit): the
+ * link's step or operation, then the browser's error name and message, else
+ * the link's own message, e.g. "claim NetworkError: Unable to claim interface."
+ * or "info The CX II sent no data.". '' for a failure before the link.
  */
 export function failDetail(err) {
   const c = err?.cause;
-  const parts = [err?.step, c ? `${c.name ?? 'Error'}: ${c.message ?? c}` : (err?.code ? '' : `${err?.name ?? 'Error'}: ${err?.message ?? err}`)];
-  return parts.filter(Boolean).join(' ').slice(0, 100);
+  const at = err?.step ?? err?.op;
+  const what = c ? `${c.name ?? 'Error'}: ${c.message ?? c}` : !err?.code ? `${err?.name ?? 'Error'}: ${err?.message ?? err}` : at ? err.message : '';
+  return [at, what].filter(Boolean).join(' ').slice(0, 100);
 }
 
-/** The words for a failReason. */
-export function failText(reason) {
+/** The words for a failReason, on a `platform` (platformOf). */
+export function failText(reason, platform = '') {
+  if (reason === 'busy_elsewhere' && platform === 'windows') {
+    return 'Another program is using your calculator. Close TI\'s software, unplug the calculator, plug it back in, then click Connect.';
+  }
   return {
-    cancelled: 'No calculator was picked. Click Connect and choose your TI-Nspire from the list.',
+    cancelled: 'Didn\'t see your TI-Nspire in the list? Make sure it\'s on, or try a different USB cable.',
     no_webusb: 'This browser can\'t reach USB devices. Use Chrome or Edge on a computer.',
     windows_driver: 'On Windows, an original TI-Nspire CX can\'t connect from a browser. Send the file with TI\'s TI-Nspire software instead.',
     linux_permission: 'Linux blocked the calculator. It needs a udev rule for TI devices before a browser can use it.',

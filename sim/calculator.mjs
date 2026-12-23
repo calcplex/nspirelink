@@ -137,11 +137,14 @@ export class SimNspire {
     this.configuration = model === 'cx2' ? this.configurations[0] : null;
     // Faults a test can set.
     this.silent = false;          // answer nothing at all
+    this.stuck = false;           // answer nothing until the link is started over
     this.refuseReset = false;     // reset() throws
     this.refuseConfig = false;    // switching to another configuration throws
     this.noAddressRequest = false; // a classic unit sends no address request after a reset
     this.nackNext = false;        // refuse the next host packet (classic)
     this.full = false;            // refuse files for lack of space
+    this.repeatStreams = false;   // CX II: send every stream message twice, as when an acknowledgement is late
+    this.garbleNext = null;       // CX II: 'checksum' or 'length', spoil the next stream message, then send it again
     this.#fresh();
   }
 
@@ -237,7 +240,7 @@ export class SimNspire {
     const b = new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength ?? data.length).slice();
     this.log.push({ dir: 'out', bytes: b });
     if (ep !== 1) this.#violate(`OUT on endpoint ${ep}`);
-    if (!this.silent) {
+    if (!this.silent && !this.stuck) {
       if (this.model === 'cx2') this.#fromHostNnse(b); else this.#fromHostNav(b);
     }
     return { status: 'ok', bytesWritten: b.length };
@@ -250,6 +253,13 @@ export class SimNspire {
       this.#readers.push({ resolve, reject, length });
       this.#pump();
     });
+  }
+
+  /** Plug in: the host configures the calculator, which starts its link by itself. */
+  plugIn() {
+    this.configuration = this.configurations[0];
+    this.#fresh();
+    this.#start();
   }
 
   /** Unplug: pending and later transfers fail as WebUSB's do. */
@@ -275,6 +285,7 @@ export class SimNspire {
   #lastHostSeq = null;
 
   #fresh() {
+    this.stuck = false;
     this.#outbox = [];
     this.#addressed = false;
     this.#handshake = 0;
@@ -314,12 +325,27 @@ export class SimNspire {
   }
 
   #nnse(fields) {
-    let m = nnseMessage({ seqno: this.#nnseSeq, ...fields });
-    // A real CX II sends a 64-byte message as a 65-byte transfer (observed on a
-    // CX II CAS), so a 64-byte USB packet never ends a transfer.
+    const seqno = this.#nnseSeq;
+    const stream = fields.service === 0x04;
+    if (stream && this.garbleNext) {
+      const bad = nnseMessage({ seqno, ...fields });
+      if (this.garbleNext === 'length') { bad[6] = 0; bad[7] = 0; } else bad[10] ^= 0x55;
+      this.garbleNext = null;
+      this.#sendPadded(bad);
+      this.#sendPadded(nnseMessage({ seqno, ...fields, reqAck: 9 }));
+    } else {
+      this.#sendPadded(nnseMessage({ seqno, ...fields }));
+      // The same message and number again, marked 8: not the first try.
+      if (stream && this.repeatStreams) this.#sendPadded(nnseMessage({ seqno, ...fields, reqAck: 9 }));
+    }
+    this.#nnseSeq = (this.#nnseSeq + 1) & 0xFFFF;
+  }
+
+  // A real CX II sends a 64-byte message as a 65-byte transfer, so a 64-byte USB
+  // packet never ends a transfer.
+  #sendPadded(m) {
     if (m.length % 64 === 0) { const p = new Uint8Array(m.length + 1); p.set(m); m = p; }
     this.#send(m);
-    this.#nnseSeq = (this.#nnseSeq + 1) & 0xFFFF;
   }
 
   #fromHostNnse(b) {

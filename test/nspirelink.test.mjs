@@ -296,3 +296,100 @@ test('cx2: a 64-byte message padded to 65 bytes in one transfer does not shift t
   assert.equal((await link.info()).model, 'cx2');
   assert.deepEqual(sim.violations, []);
 });
+
+// A browser that refuses both the configuration switch and the USB reset, so
+// nothing makes a CX II start its link over.
+function noRestart(opts) {
+  const sim = new SimNspire({ model: 'cx2', ...opts });
+  sim.refuseConfig = true;
+  sim.refuseReset = true;
+  sim.plugIn();
+  return sim;
+}
+
+test('cx2 that cannot be restarted: a calculator just plugged in connects by its handshake', async () => {
+  const sim = noRestart();
+  const link = NspireLink.fromDevice(sim, { timeout: 500, addressWait: 100 });
+  await link.open();
+  await link.ready();
+  assert.equal(link.anomalies.noHandshake, 0);
+  assert.equal((await link.info()).model, 'cx2');
+  assert.deepEqual(sim.violations, []);
+});
+
+test('cx2 that cannot be restarted: a calculator an earlier session addressed connects again without a replug', async () => {
+  const sim = noRestart({ files: { '/a.tns': pattern(300) } });
+  for (let i = 0; i < 3; i++) {
+    const link = NspireLink.fromDevice(sim, { timeout: 500, addressWait: 100 });
+    await link.open();
+    await link.ready();
+    assert.equal(link.anomalies.noHandshake, i ? 1 : 0);
+    assert.equal((await link.info()).model, 'cx2');
+    await link.put('/b.tns', pattern(4000));
+    assert.deepEqual(await link.get('/b.tns'), pattern(4000));
+    await link.close();
+  }
+  assert.deepEqual(sim.violations, []);
+});
+
+test('cx2 that cannot be restarted: an answer left over from the last session is not taken for a handshake', async () => {
+  const sim = noRestart();
+  const first = NspireLink.fromDevice(sim, { timeout: 500, addressWait: 100 });
+  await first.open();
+  await first.ready();
+  await first.info();
+  await first.close();
+  const old = encodePacket({ srcAddr: 0x6401, srcSid: 0x4060, dstAddr: 0x6400, dstSid: 0x8000, data: [0xFF, 0x00] });
+  sim.inject(encodeNnse({ service: 0x04, src: 0x01, dest: 0xFE, reqAck: 9, seqno: 40, data: old }));
+  const link = NspireLink.fromDevice(sim, { timeout: 500, addressWait: 100 });
+  await link.open();
+  await link.ready();
+  assert.equal((await link.info()).model, 'cx2');
+  assert.deepEqual(sim.violations, []);
+});
+
+test('cx2 that cannot be restarted: a handshake that comes late is still answered', async () => {
+  const sim = noRestart();
+  const real = sim.transferIn.bind(sim);
+  const t0 = Date.now();
+  sim.transferIn = async (...a) => { const r = await real(...a); const left = 200 - (Date.now() - t0); if (left > 0) await new Promise(f => setTimeout(f, left)); return r; };
+  const link = NspireLink.fromDevice(sim, { timeout: 1000, addressWait: 50 });
+  await link.open();
+  await link.ready();
+  assert.equal(link.anomalies.noHandshake, 1);
+  assert.equal((await link.info()).model, 'cx2');
+});
+
+test('cx2 that cannot be restarted: a calculator that never answers fails in the time it always did', async () => {
+  const sim = noRestart();
+  sim.transferIn = () => new Promise(() => {});
+  const link = NspireLink.fromDevice(sim, { timeout: 300, addressWait: 100 });
+  await link.open();
+  const t0 = Date.now();
+  await assert.rejects(link.ready(), e => e.code === 'TIMEOUT' && e.op === 'ready');
+  assert.ok(Date.now() - t0 < 400, `${Date.now() - t0} ms`);
+  assert.equal(link.opened, false);
+});
+
+test('cx2: an answer the calculator sends twice is read once', async () => {
+  const files = { '/a.tns': pattern(5000), '/b.tns': pattern(10) };
+  const { sim, link } = await connect({ model: 'cx2', files });
+  sim.repeatStreams = true;
+  assert.equal((await link.info()).deviceName, 'TI-Nspire');
+  assert.equal((await link.list('/')).filter(e => !e.dir).length, 2);
+  assert.deepEqual(await link.get('/a.tns'), pattern(5000));
+  await link.put('/c.tns', pattern(4000));
+  assert.deepEqual(sim.files.get('/c.tns').bytes, pattern(4000));
+  assert.ok(link.anomalies.repeatDropped > 0);
+  assert.deepEqual(sim.violations, []);
+});
+
+for (const kind of ['checksum', 'length']) {
+  test(`cx2: a message with a bad ${kind} is skipped and its repeat is read`, async () => {
+    const { sim, link } = await connect({ model: 'cx2' });
+    sim.garbleNext = kind;
+    assert.equal((await link.info()).model, 'cx2');
+    assert.equal(link.anomalies.badMessage, 1);
+    assert.deepEqual(sim.violations, []);
+  });
+}

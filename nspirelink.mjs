@@ -45,6 +45,8 @@ const NNSE = Object.freeze({ ADDR_REQ: 0x01, TIME: 0x02, STREAM: 0x04, UNKNOWN: 
 const NNSE_ME = 0xFE;
 const NNSE_ALL = 0xFF;
 const NNSE_CALC = 0x01;
+// In reqAck: this message was sent before and nobody acknowledged it (cx2.cpp).
+const NNSE_REPEAT = 0x08;
 // cx2.cpp reads up to ten messages for a handshake, an acknowledgement or a
 // stream packet before it gives up.
 const NNSE_TRIES = 10;
@@ -58,6 +60,9 @@ const FILE_END_TIMEOUT_MS = 60000;
 // How long ready() waits for a classic calculator's address request before
 // it addresses the calculator anyway (libnspire waits NSP_TIMEOUT and fails).
 const ADDRESS_WAIT_MS = 4000;
+// The same wait for a CX II's handshake, which a restarted one starts within
+// 250 ms (see open()).
+const HANDSHAKE_WAIT_MS = 2000;
 const CLEAR_HALT_MS = 1000;
 // What one IN transfer asks for: more than any NavNet packet or NNSE message,
 // in whole 512-byte USB packets.
@@ -87,7 +92,12 @@ export const LINK_LOST = Object.freeze(['TIMEOUT', 'USB_ERROR', 'DISCONNECTED', 
 //                     was addressed anyway
 //   unexpectedFirst   the first packet was not an address request
 //   resetFailed       the browser refused the USB reset (libnspire fails)
-//   badMessage        a CX II message with a bad checksum, skipped (libnspire skips it too)
+//   noHandshake       a CX II sent no handshake in time, so it was sent the address
+//                     packet without one
+//   badMessage        a CX II message with a bad checksum or length, skipped and not
+//                     acknowledged (libnspire skips it too)
+//   repeatDropped     a CX II stream message marked as sent before, and already read:
+//                     acknowledged again and dropped
 //   keptStream        a CX II stream message that came while waiting for an
 //                     acknowledgement, kept for the next read (libnspire drops it)
 //   foreignPacket     a packet for another service, acknowledged or refused (as libnspire)
@@ -97,7 +107,7 @@ export const LINK_LOST = Object.freeze(['TIMEOUT', 'USB_ERROR', 'DISCONNECTED', 
 //   paddingDropped    bytes after a packet or CX II message in the same USB
 //                     transfer, dropped (libnspire reads one per transfer and
 //                     drops them too). A real CX II pads a 64-byte message to 65.
-export const ANOMALIES = Object.freeze(['noAddressRequest', 'unexpectedFirst', 'resetFailed', 'badMessage', 'keptStream', 'foreignPacket', 'haltsCleared', 'configSwitchFailed', 'paddingDropped']);
+export const ANOMALIES = Object.freeze(['noAddressRequest', 'unexpectedFirst', 'resetFailed', 'noHandshake', 'badMessage', 'repeatDropped', 'keptStream', 'foreignPacket', 'haltsCleared', 'configSwitchFailed', 'paddingDropped']);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -315,7 +325,7 @@ export class NspireLink {
   /**
    * A link over a USBDevice. `timeout` applies to each USB transfer,
    * `fileTimeout` to the calculator's answer once a whole file was sent,
-   * `addressWait` to a classic calculator's first packet. `reset: false`
+   * `addressWait` to the calculator's first packet. `reset: false`
    * skips the USB reset libnspire does when it opens a calculator (a CX II
    * is never reset unless its configuration switch is refused; see open()).
    */
@@ -350,11 +360,14 @@ export class NspireLink {
   #nnseSeq = 0;
   #nnseDone = false;
   #streams = [];
+  #lastStream = null;
+  #resumed = false;
 
-  constructor(device, { timeout = TIMEOUT_MS, fileTimeout = FILE_END_TIMEOUT_MS, addressWait = ADDRESS_WAIT_MS, reset = true } = {}) {
+  constructor(device, { timeout = TIMEOUT_MS, fileTimeout = FILE_END_TIMEOUT_MS, addressWait, reset = true } = {}) {
     if (!device) throw new NspireLinkError('NO_DEVICE', 'No USB device was given.');
     this.device = device;
     this.cx2 = device.productId === CX2_PRODUCT_ID;
+    addressWait ??= this.cx2 ? HANDSHAKE_WAIT_MS : ADDRESS_WAIT_MS;
     this.#timeout = timeout;
     this.#fileTimeout = fileTimeout;
     this.#addressWait = addressWait;
@@ -377,7 +390,8 @@ export class NspireLink {
    * device. libusb follows that; Chrome does not, and the CX II has no serial
    * number, so the page loses its permission and the claim fails. Without
    * either, a CX II that an earlier session addressed sends nothing at all.
-   * If the browser refuses the switch, open() falls back to the reset.
+   * If the browser refuses the switch, open() falls back to the reset; if it
+   * refuses both, ready() speaks first.
    */
   async open() {
     const d = this.device;
@@ -442,6 +456,9 @@ export class NspireLink {
   /**
    * nspire_init after the USB part: a classic calculator's address request
    * answered (a CX II's NNSE handshake comes first), so services can run.
+   *
+   * A CX II that sends no handshake (one an earlier session addressed and
+   * open() could not restart) is sent the address packet without it.
    */
   ready() {
     return this.#run('ready', async () => {
@@ -451,6 +468,14 @@ export class NspireLink {
       this.#nnseSeq = 0;
       this.#nnseDone = false;
       this.#streams = [];
+      this.#lastStream = null;
+      this.#resumed = false;
+      let wait = this.#timeout;
+      if (this.cx2 && !(await this.#nnseHeard())) {
+        this.#anomaly('noHandshake', `nothing in ${this.#addressWait} ms`);
+        this.#resumed = this.#nnseDone = true;
+        wait = Math.max(0, wait - this.#addressWait);
+      }
       if (!this.cx2) {
         let first = null;
         try {
@@ -464,7 +489,7 @@ export class NspireLink {
         }
         if (first && first.srcSid !== SID_ADDRESS) this.#anomaly('unexpectedFirst', `service ${hex(first.srcSid)}`);
       }
-      await this.#packetSend({ ...this.#packetNew(), data: [...be16(DEVICE_ADDR), 0xFF, 0x00] });
+      await this.#packetSend({ ...this.#packetNew(), data: [...be16(DEVICE_ADDR), 0xFF, 0x00] }, wait);
       this.#hostSid = FIRST_HOST_SID;
       this.#ready = true;
     }, { allowUnready: true });
@@ -687,11 +712,11 @@ export class NspireLink {
   // -------------------------------------------------------------------------
   // Packets (packet.c)
 
-  async #packetSend(p) {
+  async #packetSend(p, timeout = this.#timeout) {
     const bytes = encodePacket(p);
     this.#emit('out', bytes);
-    if (this.cx2) await this.#nnseSendStream(bytes);
-    else await this.#write(bytes, this.#timeout, 'sending a packet');
+    if (this.cx2) await this.#nnseSendStream(bytes, timeout);
+    else await this.#write(bytes, timeout, 'sending a packet');
   }
 
   async #packetRecv(timeout = this.#timeout) {
@@ -728,19 +753,43 @@ export class NspireLink {
     if (!this.#nnseDone) throw new NspireLinkError('BUSY', 'The CX II did not finish connecting.');
   }
 
-  async #nnseSendStream(navnet) {
-    await this.#nnseReady(this.#timeout);
+  // Whether the first message of a handshake comes in time; anything before it
+  // was left over from an earlier session. The read stays pending when nothing
+  // comes (#fill), so a late handshake is not lost.
+  async #nnseHeard() {
+    try {
+      for (let i = 0; i < NNSE_TRIES; i++) {
+        const m = await this.#nnseRead(this.#addressWait);
+        if (m) await this.#nnseHandle(m);
+        if (m?.service === NNSE.ADDR_REQ) return true;
+      }
+    } catch (e) {
+      if (e?.code !== 'TIMEOUT') throw e;
+    }
+    return false;
+  }
+
+  async #nnseSendStream(navnet, timeout) {
+    await this.#nnseReady(timeout);
     const seqno = this.#nextSeqno();
     await this.#nnseWrite({ service: NNSE.STREAM, reqAck: 1, seqno, data: navnet });
     for (let i = 0; i < NNSE_TRIES; i++) {
-      const m = await this.#nnseRead(this.#timeout);
+      const m = await this.#nnseRead(timeout);
       if (!m) continue;
       const stream = await this.#nnseHandle(m);
       if (stream) {
         this.#streams.push(stream);
         this.#anomaly('keptStream', `${stream.length} bytes before the acknowledgement`);
       }
-      if (m.dest === NNSE_ME && m.service === (NNSE.STREAM | NNSE.ACK) && m.seqno === seqno) return;
+      // Its handshake came after all: finish that, then send this again.
+      if (this.#resumed && m.service === NNSE.ADDR_REQ) {
+        this.#resumed = this.#nnseDone = false;
+        return this.#nnseSendStream(navnet, timeout);
+      }
+      if (m.dest === NNSE_ME && m.service === (NNSE.STREAM | NNSE.ACK) && m.seqno === seqno) {
+        this.#resumed = false;
+        return;
+      }
     }
     throw new NspireLinkError('BUSY', 'The CX II did not acknowledge a packet.');
   }
@@ -785,6 +834,11 @@ export class NspireLink {
         await this.#nnseSend(NNSE.UNKNOWN, [0x81, 0x03]);
         return null;
       case NNSE.STREAM:
+        if (m.reqAck & NNSE_REPEAT && m.seqno === this.#lastStream) {
+          this.#anomaly('repeatDropped', `message ${m.seqno}`);
+          return null;
+        }
+        this.#lastStream = m.seqno;
         return m.data.slice();
       default:
         return null;
@@ -813,10 +867,12 @@ export class NspireLink {
     const length = readBe16(this.#rx, 6);
     if (length < NNSE_HEADER || length > NNSE_MAX) {
       this.#rx = new Uint8Array(0);
-      throw protocolError(`A CX II message said it was ${length} bytes long.`);
+      this.#anomaly('badMessage', `${length} bytes long`);
+      return null;
     }
     await this.#fill(length, timeout, 'a CX II message');
-    const m = decodeNnse(this.#take(length, 'CX II message'));
+    const bytes = this.#take(length, 'CX II message');
+    const m = decodeNnse(bytes);
     if (!m) this.#anomaly('badMessage', `service ${hex(bytes[1])}`);
     return m;
   }

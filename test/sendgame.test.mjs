@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { NspireLink } from '../nspirelink.mjs';
 import { SimNspire } from '../sim/calculator.mjs';
 import {
-  openLink, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, platformOf,
+  openLink, relink, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, platformOf,
   connectParams, calcLine, SPACE_MARGIN, failDetail,
 } from '../calcplex/sendgame.mjs';
 
@@ -111,7 +111,7 @@ test('words: plain, short, no em dashes', () => {
   const all = [
     sendText(game, { result: 'sent' }), sendText(game, { result: 'exists_different' }), sendText(game, { result: 'no_space', need: 5000, left: 100 }),
     deleteText(game, { result: 'deleted' }), deleteText(game, { result: 'not_there' }), deleteText(game, { result: 'not_ours' }),
-    ...['cancelled', 'no_webusb', 'windows_driver', 'linux_permission', 'busy_elsewhere', 'open_failed', 'not_nspire', 'timeout', 'disconnected', 'link', 'other'].map(failText),
+    ...['cancelled', 'no_webusb', 'windows_driver', 'linux_permission', 'busy_elsewhere', 'open_failed', 'not_nspire', 'timeout', 'disconnected', 'link', 'other'].flatMap(r => [failText(r), failText(r, 'windows')]),
     calcLine({ name: 'TI-Nspire CX II CAS', os: '6.2.0.333' }),
   ];
   for (const s of all) {
@@ -136,9 +136,13 @@ test('failure reasons', () => {
   assert.equal(failReason(e('OPEN_FAILED'), { platform: 'windows', productId: 0xE022 }), 'open_failed');
   assert.equal(failReason(open('open', 'SecurityError', 'Access denied.'), { platform: 'linux' }), 'linux_permission');
   assert.equal(failReason(open('claim', 'NetworkError'), { platform: 'linux' }), 'busy_elsewhere');
+  assert.match(failText('busy_elsewhere', 'windows'), /Close TI's software, unplug the calculator, plug it back in/);
+  assert.doesNotMatch(failText('busy_elsewhere', 'mac'), /unplug/i);
   assert.equal(failText('open_failed'), 'Couldn\'t open the calculator. Unplug it, plug it back in, then click Connect.');
   assert.equal(failDetail(open('claim', 'NetworkError', 'Unable to claim interface.')), 'claim NetworkError: Unable to claim interface.');
   assert.equal(failDetail({ code: 'TIMEOUT', message: 'm' }), '');
+  assert.equal(failDetail({ code: 'PROTOCOL', op: 'info', message: 'The CX II sent no data.' }), 'info The CX II sent no data.');
+  assert.equal(failDetail({ code: 'USB_ERROR', op: 'ready', cause: { name: 'NetworkError', message: 'x' } }), 'ready NetworkError: x');
   assert.equal(failDetail(new TypeError('boom')), 'TypeError: boom');
   assert.ok(failDetail(open('claim', 'NetworkError', 'y'.repeat(300))).length <= 100);
   assert.equal(failReason(e('TIMEOUT')), 'timeout');
@@ -219,16 +223,56 @@ test('cx2: a refused configuration switch falls back to the reset', async () => 
   assert.equal((await link.info()).model, 'cx2');
 });
 
-test('cx2: an addressed CX II that is neither reset nor switched sends nothing', async () => {
-  // Why open() must restart it: measured on a CX II CAS, three runs out of three.
+test('cx2: an addressed CX II that is neither reset nor switched sends nothing until it is spoken to', async () => {
   const sim = new SimNspire({ model: 'cx2' });
   const first = NspireLink.fromDevice(sim, { timeout: 300 });
   await first.open(); await first.ready(); await first.close();
   sim.configurations = [sim.configurations[0]]; // as if it had one configuration
-  const again = NspireLink.fromDevice(sim, { timeout: 300, reset: false });
+  const heard = sim.log.length;
+  const again = NspireLink.fromDevice(sim, { timeout: 300, addressWait: 100, reset: false });
   await again.open();
-  await assert.rejects(again.ready(), e => e.code === 'TIMEOUT');
+  await again.ready();
+  assert.equal(sim.log[heard].dir, 'out');
+  assert.equal(again.anomalies.noHandshake, 1);
+  assert.equal((await again.info()).model, 'cx2');
 });
+
+test('cx2 that cannot be restarted: a second page load connects without a replug or a second picker', async () => {
+  const sim = new SimNspire({ model: 'cx2' });
+  sim.refuseConfig = true;
+  sim.refuseReset = true;
+  sim.plugIn();
+  let asked = 0;
+  const usb = { requestDevice: async () => { asked++; return sim; }, getDevices: async () => (asked ? [sim] : []) };
+  for (let i = 0; i < 2; i++) {
+    const link = await openLink({ usb, wait: async () => {}, options: { timeout: 500, addressWait: 100 } });
+    const c = await readCalculator(link, [game]);
+    assert.equal(c.info.model, 'cx2');
+    assert.equal((await sendGame(link, game, bytes, { info: c.info })).result, 'sent');
+    await link.close();
+  }
+  assert.equal(asked, 1);
+  assert.deepEqual(sim.violations, []);
+});
+
+for (const model of ['cx', 'cx2']) {
+  test(`${model}: relink talks again to a calculator whose link got stuck, without the browser's list`, async () => {
+    const { sim, link } = await connect({ model });
+    sim.stuck = true;
+    await assert.rejects(sendGame(link, game, bytes), e => e.code === 'TIMEOUT');
+    const again = await relink(link, { timeout: 500, addressWait: 200 });
+    assert.equal((await sendGame(again, game, bytes)).result, 'sent');
+    assert.deepEqual(sim.files.get('/Pacman.tns').bytes, bytes);
+    assert.deepEqual(sim.violations, []);
+  });
+
+  test(`${model}: relink to a calculator that is gone fails and leaves it closed`, async () => {
+    const { sim, link } = await connect({ model });
+    sim.unplug();
+    await assert.rejects(relink(link, { timeout: 200, addressWait: 100 }), e => e.code === 'OPEN_FAILED');
+    assert.equal(sim.opened, false);
+  });
+}
 
 test('openLink: a refused open carries the product id for the Windows reason', async () => {
   const sim = new SimNspire({ model: 'cx' });
