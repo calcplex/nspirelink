@@ -27,16 +27,16 @@ export const gamePath = game => `/${game.file}`;
 export const servedSizes = game => [game.size, ...(game.oldSizes ?? [])].filter(Number.isInteger);
 
 /**
- * Pick, open and ready a calculator: one the page may already use, else the
- * browser's picker (so call it from a click). If the USB reset makes the
+ * Pick, open and ready a calculator: `device`, else one the page may already
+ * use, else the browser's picker (so call it from a click). If the USB reset makes the
  * device come back as a new one (a re-enumeration, which some platforms do),
  * the open is tried once more on it without a reset. Errors carry the
  * picked device's `productId`.
  */
-export async function openLink({ usb = globalThis.navigator?.usb, wait = ms => new Promise(r => setTimeout(r, ms)), options } = {}) {
+export async function openLink({ device, usb = globalThis.navigator?.usb, wait = ms => new Promise(r => setTimeout(r, ms)), options } = {}) {
   let link = null;
   try {
-    const known = (await NspireLink.granted({ usb }))[0];
+    const known = device ?? (await NspireLink.granted({ usb }))[0];
     link = known ? NspireLink.fromDevice(known, options) : await NspireLink.request({ usb, ...options });
     try {
       await link.open();

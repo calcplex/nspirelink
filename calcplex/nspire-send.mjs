@@ -25,12 +25,13 @@
 // lists (a page under a hub reads the hub's list). data-ns-kind="programs"
 // marks the math hub and its pages.
 
-import { LINK_LOST, CX2_PRODUCT_ID } from '../nspirelink.mjs';
+import { LINK_LOST, CX2_PRODUCT_ID, NspireLink } from '../nspirelink.mjs';
 import {
   openLink, relink, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, failDetail, platformOf,
   connectParams, calcLine,
 } from './sendgame.mjs';
 import { makeOneSplit, showIn, showBusy, watchMenus } from './send-ui.mjs';
+import { IN_OTHER_TAB, TAB_BUSY_TEXT, tabLink } from './tablink.mjs';
 
 const TAG = document.querySelector('script[src*="/nspire-send.mjs"]');
 const CFG = TAG?.dataset ?? {};
@@ -62,6 +63,9 @@ let games = [];
 let link = null;
 let calc = null;
 let busy = false;
+let connecting = false; // a connect or a return nobody clicked for
+let parked = '';        // another tab of the site has the calculator
+let used = false;       // Connect was clicked here: the page may connect on its own again
 
 function track(event, params) {
   try {
@@ -74,17 +78,74 @@ function esc(s) {
   return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 }
 
+const reasonOf = (e, productId = link?.device?.productId) =>
+  (e?.code === 'TAB_BUSY' ? 'tab_busy' : failReason(e, { platform: PLATFORM, productId }));
+
+// On Windows a calculator opened a second time may not answer until it is
+// plugged in again, so there only a click opens or closes it.
+const ONLY_CLICKS = PLATFORM === 'windows';
+
+// The calculator among the site's tabs, and let go while this one is hidden
+// with nothing running.
+const handoff = tabLink({
+  name: 'nspire-usb',
+  link: () => link,
+  forget,
+  busy: () => busy,
+  parked: () => parked,
+  park: who => { parked = who; paint(who ? 'elsewhere' : 'idle'); },
+  waiting: on => { connecting = on; changed(); },
+  connect: async () => { if ((await NspireLink.granted()).length) await connect({ quiet: true }); },
+  refresh: () => (used && !ONLY_CLICKS ? handoff.look() : undefined),
+  keep: ONLY_CLICKS,
+  open: reopen,
+  moved: l => { link = l; },
+  list: async () => reread,
+  listed: now => { calc = now; mark(); paint('ok'); },
+  held: e => reasonOf(e) === 'busy_elsewhere',
+  lost: e => paint('fail', { reason: reasonOf(e) }),
+  report: (outcome, e) => track('nspire_link_back', { outcome, ...(e ? { reason: reasonOf(e) } : {}) }),
+  changed,
+});
+
+// A return opens the calculator and reads it; one that does not answer is
+// tried once more on a new link, as a send is.
+let reread = null;
+async function reopen(l, again = true) {
+  let next = null;
+  try {
+    next = await openLink({ device: l.device });
+    reread = await readCalculator(next, games);
+    return next;
+  } catch (e) {
+    await next?.close();
+    if (!again || link !== l || reasonOf(e) === 'busy_elsewhere') throw e;
+    return reopen(l, false);
+  }
+}
+
+function mark() {
+  for (const c of cards) c.there = calc?.onCalc.get(c.game.file) ?? null;
+}
+
+function forget() {
+  link = null;
+  calc = null;
+  mark();
+}
+
 function changed() {
+  handoff.tell();
   for (const c of cards) c.paint();
+  const go = panel.querySelector('.ns-conn-go');
+  if (go) go.disabled = busy || connecting;
   // A page's one card: the panel says whether the calculator has it.
   if (LEAF && link && calc && !busy) paint('ok');
 }
 
 // A page has no Connect button: its Send to calculator connects.
-function failWords(reason) {
-  const text = failText(reason, PLATFORM);
-  return LEAF ? text.replace(/\b([Cc])lick Connect\b/g, '$1lick Send to calculator') : text;
-}
+const ownButton = text => (LEAF ? text.replace(/\b([Cc])lick Connect\b/g, '$1lick Send to calculator') : text);
+const failWords = reason => ownButton(reason === 'tab_busy' ? TAB_BUSY_TEXT : failText(reason, PLATFORM));
 
 // ---------------------------------------------------------------------------
 // The panel (the Evo hub's .evo-conn: blue, green when connected, amber on a
@@ -93,7 +154,7 @@ function failWords(reason) {
 function paint(state, extra = {}) {
   const on = panel.querySelector('.ns-on');
   const pickHint = panel.querySelector('.ce-hint');
-  if (pickHint) pickHint.hidden = state === 'ok' || state === 'fail';
+  if (pickHint) pickHint.hidden = ['ok', 'fail', 'elsewhere'].includes(state);
   const goButton = (label = 'Connect your calculator', disabled = false) =>
     `<button type="button" class="btn ns-conn-go"${disabled ? ' disabled' : ''}>${label}</button>`;
   // Shown on Windows only (<html class="ns-onwin">, set in <head>).
@@ -109,6 +170,8 @@ function paint(state, extra = {}) {
   panel.className = 'evo-conn' + (state === 'ok' ? ' ok' : state === 'fail' ? ' warn' : '');
   if (state === 'idle') {
     on.innerHTML = `<p class="msg">${PANEL_ON}</p>${LEAF ? '' : goButton()}${hint}`;
+  } else if (state === 'elsewhere') {
+    on.innerHTML = `<p class="msg">${ownButton(IN_OTHER_TAB)}</p>${LEAF ? '' : goButton()}`;
   } else if (state === 'connecting') {
     on.innerHTML = LEAF ? '<p class="msg">Select your calculator in the popup…</p>'
       : `<p class="msg">${PANEL_ON}</p>${goButton('Select your calculator in the popup…', true)}`;
@@ -126,37 +189,60 @@ function paint(state, extra = {}) {
 
 async function dropLink() {
   const l = link;
-  link = null;
-  calc = null;
-  for (const c of cards) c.there = null;
+  forget();
   changed();
   try { await l?.close(); } catch { /* already gone */ }
 }
 
-/** Connect (from a click), read the calculator, mark the cards. Resolves true when connected. */
-async function connect() {
-  if (link) return true;
-  if (busy) return false;
-  busy = true;
-  changed();
-  paint('connecting');
+/**
+ * Connect, read the calculator, mark the cards. Resolves true when connected.
+ * `quiet` is a connect nobody clicked for: it says nothing when it fails.
+ */
+async function connect({ quiet = false } = {}) {
+  if (busy || (connecting && !quiet)) return false;
+  if (link && !handoff.asleep()) return true;
+  if (!quiet) {
+    busy = used = true;
+    parked = '';
+    changed();
+  }
   try {
-    link = await openLink();
-    calc = await readCalculator(link, games);
-    for (const c of cards) c.there = calc.onCalc.get(c.game.file) ?? null;
+    if (handoff.asleep()) {
+      await handoff.wake();
+      return !!link;
+    }
+    if (!quiet) {
+      paint('connecting');
+      if ((await handoff.claim()) === 'busy') throw Object.assign(new Error(TAB_BUSY_TEXT), { code: 'TAB_BUSY' });
+    }
+    const l = await openLink();
+    if (parked) {
+      await l.close();
+      return false;
+    }
+    link = l;
+    const now = await readCalculator(l, games);
+    if (link !== l) return false;
+    calc = now;
+    mark();
     paint('ok');
     const mended = ['noHandshake', 'repeatDropped', 'badMessage'].filter(k => link.anomalies[k]).join(' ');
     track('nspire_connect', { ...connectParams(calc), ...(mended ? { detail: mended } : {}) });
     return true;
   } catch (e) {
     const productId = e?.productId ?? link?.device?.productId;
-    const reason = failReason(e, { platform: PLATFORM, productId });
+    const reason = reasonOf(e, productId);
+    handoff.failed(e);
+    if (quiet) {
+      await dropLink();
+      return false;
+    }
     track('nspire_connect_fail', { reason, ...(productId ? { model: productId === CX2_PRODUCT_ID ? 'cx2' : 'cx' } : {}), ...(e?.code ? { code: e.code } : {}), ...(failDetail(e) ? { detail: failDetail(e) } : {}) });
     await dropLink();
     paint('fail', { reason });
     return false;
   } finally {
-    busy = false;
+    if (!quiet) busy = false;
     changed();
   }
 }
@@ -243,7 +329,7 @@ function mountCard(btn) {
   });
 
   async function linkFailed(e, op) {
-    const reason = failReason(e, { platform: PLATFORM, productId: link?.device?.productId });
+    const reason = reasonOf(e);
     track(`nspire_${op}`, { game: game.file, result: 'fail', reason, ...(e?.code ? { code: e.code } : {}), ...(failDetail(e) ? { detail: failDetail(e) } : {}) });
     if (LINK_LOST.includes(e?.code) || !link?.opened) {
       await dropLink();
@@ -255,8 +341,7 @@ function mountCard(btn) {
   }
 
   async function send(replace = false) {
-    if (busy) return;
-    if (!link && !(await connect())) return;
+    if (busy || !(await connect())) return;
     busy = true;
     changed();
     try {
@@ -305,7 +390,7 @@ function mountCard(btn) {
   }
 
   async function remove(via) {
-    if (busy || !link) return;
+    if (busy || !link || !(await connect())) return;
     busy = true;
     changed();
     try {
@@ -327,8 +412,7 @@ function mountCard(btn) {
   // Delete from calculator in the menu, before the page has read the
   // calculator: connect first, then the same Delete.
   async function removeFirst() {
-    if (busy) return;
-    if (!link && !(await connect())) return;
+    if (busy || !(await connect())) return;
     if (c.there?.ours) return remove('menu');
     const r = c.there ? { result: 'not_ours' } : { result: 'not_there' };
     track('nspire_delete', { game: game.file, result: r.result, from: 'menu' });
@@ -342,7 +426,7 @@ function mountCard(btn) {
   c.paint = () => {
     split.setDelete(!!c.there?.ours, busy);
     split.setRemove(!link);
-    split.setBusy(busy);
+    split.setBusy(busy || connecting);
 // FIRST-BEGIN
     if (FIRST) {
       const linked = !!(link && calc);
@@ -369,7 +453,8 @@ async function mount() {
   changed();
   paint('idle');
   navigator.usb?.addEventListener('disconnect', ev => {
-    if (link && ev.device === link.device) {
+    // opening it again can make some calculators come back as a new device
+    if (link && ev.device === link.device && !(handoff.asleep() && (busy || connecting))) {
       dropLink();
       paint('fail', { reason: 'disconnected' });
     }
