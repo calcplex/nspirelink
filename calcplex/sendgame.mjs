@@ -57,6 +57,22 @@ export async function openLink({ device, usb = globalThis.navigator?.usb, wait =
   }
 }
 
+/**
+ * Whether nothing else has the calculator now. It is only claimed and let go:
+ * nothing goes over the cable, and whatever has it is not disturbed.
+ */
+export async function isFree(device) {
+  try {
+    await device.open();
+    await device.claimInterface(0);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await device.close().catch(() => {});
+  }
+}
+
 /** A new link over the calculator of one that stopped answering. The browser's list is not asked. */
 export async function relink(link, options) {
   const next = NspireLink.fromDevice(link.device, options);
@@ -231,17 +247,27 @@ export function failDetail(err) {
   return [at, what].filter(Boolean).join(' ').slice(0, 100);
 }
 
-/** The words for a failReason, on a `platform` (platformOf). */
+/**
+ * The words for a failReason, on a `platform` (platformOf), and for
+ * still_held: busy_elsewhere again after the calculator was plugged back in.
+ */
 export function failText(reason, platform = '') {
   if (reason === 'busy_elsewhere' && platform === 'windows') {
-    return 'Another program is using your calculator. Close TI\'s software, unplug the calculator, plug it back in, then click Connect.';
+    return 'Another tab or program has your calculator. Close nspireconnect.ti.com and any TI-Nspire software, unplug the calculator, plug it back in, then click Connect.';
+  }
+  if (reason === 'busy_elsewhere' && platform === 'chromeos') {
+    return 'Another tab has your calculator. Close nspireconnect.ti.com or any other tab using it, then click Connect.';
+  }
+  if (reason === 'still_held' && platform === 'chromeos') {
+    return 'Something still has your calculator. Restart the Chromebook, open only this page, then click Connect.';
   }
   return {
     cancelled: 'Didn\'t see your TI-Nspire in the list? Make sure it\'s on, or try a different USB cable.',
     no_webusb: 'This browser can\'t reach USB devices. Use Chrome or Edge on a computer.',
     windows_driver: 'On Windows, an original TI-Nspire CX can\'t connect from a browser. Send the file with TI\'s TI-Nspire software instead.',
     linux_permission: 'Linux blocked the calculator. It needs a udev rule for TI devices before a browser can use it.',
-    busy_elsewhere: 'The calculator is busy with another program. Close TI\'s software or any other tab using it, then try again.',
+    busy_elsewhere: 'Another tab or program has your calculator. Close nspireconnect.ti.com and any TI-Nspire software, then click Connect.',
+    still_held: 'Something still has your calculator. Restart the computer, open only this page, then click Connect. Or download the file and send it with TI\'s software.',
     open_failed: 'Couldn\'t open the calculator. Unplug it, plug it back in, then click Connect.',
     not_nspire: 'That isn\'t a TI-Nspire. Pick your TI-Nspire from the list.',
     timeout: 'The calculator stopped answering. Unplug it, plug it back in, then click Connect.',

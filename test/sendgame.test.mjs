@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { NspireLink } from '../nspirelink.mjs';
 import { SimNspire } from '../sim/calculator.mjs';
 import {
-  openLink, relink, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, platformOf,
+  openLink, relink, isFree, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, platformOf,
   connectParams, calcLine, SPACE_MARGIN, failDetail,
 } from '../calcplex/sendgame.mjs';
 
@@ -111,7 +111,7 @@ test('words: plain, short, no em dashes', () => {
   const all = [
     sendText(game, { result: 'sent' }), sendText(game, { result: 'exists_different' }), sendText(game, { result: 'no_space', need: 5000, left: 100 }),
     deleteText(game, { result: 'deleted' }), deleteText(game, { result: 'not_there' }), deleteText(game, { result: 'not_ours' }),
-    ...['cancelled', 'no_webusb', 'windows_driver', 'linux_permission', 'busy_elsewhere', 'open_failed', 'not_nspire', 'timeout', 'disconnected', 'link', 'other'].flatMap(r => [failText(r), failText(r, 'windows')]),
+    ...['cancelled', 'no_webusb', 'windows_driver', 'linux_permission', 'busy_elsewhere', 'still_held', 'open_failed', 'not_nspire', 'timeout', 'disconnected', 'link', 'other'].flatMap(r => ['', 'windows', 'chromeos'].map(p => failText(r, p))),
     calcLine({ name: 'TI-Nspire CX II CAS', os: '6.2.0.333' }),
   ];
   for (const s of all) {
@@ -136,8 +136,10 @@ test('failure reasons', () => {
   assert.equal(failReason(e('OPEN_FAILED'), { platform: 'windows', productId: 0xE022 }), 'open_failed');
   assert.equal(failReason(open('open', 'SecurityError', 'Access denied.'), { platform: 'linux' }), 'linux_permission');
   assert.equal(failReason(open('claim', 'NetworkError'), { platform: 'linux' }), 'busy_elsewhere');
-  assert.match(failText('busy_elsewhere', 'windows'), /Close TI's software, unplug the calculator, plug it back in/);
+  assert.match(failText('busy_elsewhere', 'windows'), /Close nspireconnect\.ti\.com and any TI-Nspire software, unplug the calculator, plug it back in/);
   assert.doesNotMatch(failText('busy_elsewhere', 'mac'), /unplug/i);
+  assert.doesNotMatch(failText('busy_elsewhere', 'chromeos'), /unplug|software/i);
+  assert.doesNotMatch(failText('still_held', 'chromeos'), /software/i);
   assert.equal(failText('open_failed'), 'Couldn\'t open the calculator. Unplug it, plug it back in, then click Connect.');
   assert.equal(failDetail(open('claim', 'NetworkError', 'Unable to claim interface.')), 'claim NetworkError: Unable to claim interface.');
   assert.equal(failDetail({ code: 'TIMEOUT', message: 'm' }), '');
@@ -151,6 +153,22 @@ test('failure reasons', () => {
   assert.equal(platformOf({ userAgentData: { platform: 'Windows' } }), 'windows');
   assert.equal(platformOf({ userAgent: 'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0)' }), 'chromeos');
   assert.equal(platformOf({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' }), 'mac');
+});
+
+test('isFree: a claim that is let go again, and nothing over the cable', async () => {
+  const sim = new SimNspire({ model: 'cx2' });
+  assert.equal(await isFree(sim), true);
+  assert.equal(sim.opened, false);
+  assert.deepEqual(sim.log, []);
+  const claim = sim.claimInterface;
+  sim.claimInterface = async () => { throw Object.assign(new Error('Unable to claim interface.'), { name: 'NetworkError' }); };
+  assert.equal(await isFree(sim), false);
+  assert.equal(sim.opened, false);
+  sim.claimInterface = claim;
+  const link = await openLink({ device: sim, options: { timeout: 500 } });
+  assert.equal((await link.info()).model, 'cx2');
+  sim.unplug();
+  assert.equal(await isFree(sim), false);
 });
 
 for (const model of ['cx', 'cx2']) {

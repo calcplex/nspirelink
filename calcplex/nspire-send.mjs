@@ -25,9 +25,9 @@
 // lists (a page under a hub reads the hub's list). data-ns-kind="programs"
 // marks the math hub and its pages.
 
-import { LINK_LOST, CX2_PRODUCT_ID, NspireLink } from '../nspirelink.mjs';
+import { LINK_LOST, CX2_PRODUCT_ID, PRODUCT_IDS, NspireLink } from '../nspirelink.mjs';
 import {
-  openLink, relink, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, failDetail, platformOf,
+  openLink, relink, isFree, readCalculator, sendGame, deleteGame, sendText, deleteText, failReason, failText, failDetail, platformOf,
   connectParams, calcLine,
 } from './sendgame.mjs';
 import { makeOneSplit, showIn, showBusy, watchMenus } from './send-ui.mjs';
@@ -66,6 +66,8 @@ let busy = false;
 let connecting = false; // a connect or a return nobody clicked for
 let parked = '';        // another tab of the site has the calculator
 let used = false;       // Connect was clicked here: the page may connect on its own again
+let held = null;        // something else has the calculator (heldNow below)
+let looking = null;     // a look whether it still does; a click waits for it
 
 function track(event, params) {
   try {
@@ -93,10 +95,10 @@ const handoff = tabLink({
   forget,
   busy: () => busy,
   parked: () => parked,
-  park: who => { parked = who; paint(who ? 'elsewhere' : 'idle'); },
+  park: who => { parked = who; held = null; paint(who ? 'elsewhere' : 'idle'); },
   waiting: on => { connecting = on; changed(); },
   connect: async () => { if ((await NspireLink.granted()).length) await connect({ quiet: true }); },
-  refresh: () => (used && !ONLY_CLICKS ? handoff.look() : undefined),
+  refresh: () => (used && !ONLY_CLICKS && !held?.look ? handoff.look() : undefined),
   keep: ONLY_CLICKS,
   open: reopen,
   moved: l => { link = l; },
@@ -122,6 +124,57 @@ async function reopen(l, again = true) {
     if (!again || link !== l || reasonOf(e) === 'busy_elsewhere') throw e;
     return reopen(l, false);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Something else has the calculator: another site's page, or a program. The
+// page looks now and then whether it was let go, and then connects by itself.
+// How it ended is counted once, nspire_held:
+//   outcome  by_itself (the page saw it let go), click (a Connect that was not
+//            refused), again (refused after it was plugged back in), left
+//   detail   where the student was meanwhile (here, another window, another tab
+//            or a window over this one, or replugged) and for how long
+//   reason   when it was let go and the connect still failed
+
+const LOOK_MS = 2000;
+const LOOK_FOR_MS = 5 * 60 * 1000;
+
+function heldNow() {
+  const was = held;
+  if (was?.unplugged) heldOver('again');
+  held = { since: was?.since ?? Date.now(), away: was?.away ?? 'here', still: !!(was?.still || was?.unplugged), unplugged: false, look: true };
+  lookOut(held);
+}
+
+function heldOver(outcome, reason) {
+  const s = ((held.freed || Date.now()) - held.since) / 1000;
+  const long = s < 5 ? 'under 5 s' : s < 30 ? 'under 30 s' : s < 120 ? 'under 2 min' : 'over 2 min';
+  track('nspire_held', { outcome, detail: `${held.unplugged ? 'replugged' : held.away} ${long}`, ...(reason ? { reason } : {}) });
+  held = null;
+}
+
+async function lookOut(h) {
+  for (const end = Date.now() + LOOK_FOR_MS; Date.now() < end;) {
+    await new Promise(resolve => setTimeout(resolve, LOOK_MS));
+    if (held !== h || !h.look) return;
+    if (document.hidden || busy || connecting) continue;
+    const [device] = await NspireLink.granted();
+    if (!device || held !== h || busy || connecting) continue;
+    looking = isFree(device);
+    h.freed = (await looking) ? Date.now() : 0;
+    looking = null;
+    if (h.freed && held === h) await handoff.look();
+  }
+  h.look = false;
+}
+
+function watchHeld() {
+  const away = where => { if (held && !busy && held.away !== 'tab') held.away = where; };
+  window.addEventListener('blur', () => away('window'));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) away('tab'); });
+  window.addEventListener('pagehide', () => { if (held) heldOver('left'); });
+  // A student who takes the file has TI's software to send it with.
+  document.addEventListener('click', e => { if (held && e.target.closest('a[href^="/downloads/nspire/"]')) held.look = false; });
 }
 
 function mark() {
@@ -207,6 +260,7 @@ async function connect({ quiet = false } = {}) {
     changed();
   }
   try {
+    if (!quiet) await looking;
     if (handoff.asleep()) {
       await handoff.wake();
       return !!link;
@@ -228,6 +282,7 @@ async function connect({ quiet = false } = {}) {
     paint('ok');
     const mended = ['noHandshake', 'repeatDropped', 'badMessage'].filter(k => link.anomalies[k]).join(' ');
     track('nspire_connect', { ...connectParams(calc), ...(mended ? { detail: mended } : {}) });
+    if (held) heldOver(quiet ? 'by_itself' : 'click');
     return true;
   } catch (e) {
     const productId = e?.productId ?? link?.device?.productId;
@@ -235,11 +290,17 @@ async function connect({ quiet = false } = {}) {
     handoff.failed(e);
     if (quiet) {
       await dropLink();
+      if (held && !held.unplugged && reason !== 'busy_elsewhere') {
+        heldOver('by_itself', reason);
+        paint('fail', { reason });
+      }
       return false;
     }
     track('nspire_connect_fail', { reason, ...(productId ? { model: productId === CX2_PRODUCT_ID ? 'cx2' : 'cx' } : {}), ...(e?.code ? { code: e.code } : {}), ...(failDetail(e) ? { detail: failDetail(e) } : {}) });
     await dropLink();
-    paint('fail', { reason });
+    if (reason === 'busy_elsewhere') heldNow();
+    else if (held && !['cancelled', 'tab_busy'].includes(reason)) heldOver('click', reason);
+    paint('fail', { reason: reason === 'busy_elsewhere' && held.still ? 'still_held' : reason });
     return false;
   } finally {
     if (!quiet) busy = false;
@@ -449,10 +510,12 @@ async function mount() {
   }
   if (PLATFORM === 'windows') document.documentElement.classList.add('ns-onwin');
   watchMenus();
+  watchHeld();
   document.querySelectorAll('.ns-send-btn').forEach(mountCard);
   changed();
   paint('idle');
   navigator.usb?.addEventListener('disconnect', ev => {
+    if (held && PRODUCT_IDS.includes(ev.device.productId)) Object.assign(held, { unplugged: true, look: false });
     // opening it again can make some calculators come back as a new device
     if (link && ev.device === link.device && !(handoff.asleep() && (busy || connecting))) {
       dropLink();
